@@ -14,9 +14,11 @@ A personal planner that installs on iPhone and iPad like an app and syncs throug
 │   ├── config.js           ← your Supabase URL + key go here
 │   ├── sw.js               ← offline support
 │   ├── manifest.webmanifest
+│   ├── vendor/ical.min.js  ← reads calendar files
 │   └── icons/
 ├── src/app.jsx             ← the app's source; edit this one
 ├── supabase/schema.sql     ← run once in Supabase
+├── supabase/functions/ics-proxy/index.ts ← calendar link reader (step 8)
 ├── package.json
 └── vercel.json
 ```
@@ -111,6 +113,40 @@ Sign in **from the home-screen app**, not from Safari. iOS keeps their storage s
 2. In the new app, sign in, then go to **Settings → Restore backup** and pick that file.
 
 It uploads to your account and appears on your other devices.
+
+## 8. Connected calendars: show Google and iPhone events (optional)
+
+This shows your Google Calendar and iCloud events inside the planner, read-only, next to your tasks.
+
+**A. Deploy the function (one time, about 3 minutes)**
+
+1. In Supabase, go to **Edge Functions → Deploy a new function → Via Editor**.
+2. Name it exactly `ics-proxy`.
+3. Delete the sample code, paste everything from `supabase/functions/ics-proxy/index.ts`, and click **Deploy function**.
+4. Leave **Verify JWT** on. Only people signed in to your planner can use the function.
+
+**B. Get your calendar links**
+
+- **Google Calendar** (on a computer): Settings → click the calendar on the left → **Integrate calendar** → copy **Secret address in iCal format**. Repeat for each calendar you want, for example Work and Personal.
+- **iPhone / iCloud:** Calendar app → **Calendars** → ⓘ next to a calendar → turn on **Public Calendar** → **Share Link…** → Copy.
+  - Anyone who has this link can view the calendar, so don't post it anywhere.
+  - If the calendars on your iPhone are really Google calendars, use the Google link instead.
+
+**C. Connect them in the app**
+
+1. Go to **Settings → Connected calendars**.
+2. Paste a link, give it a name and a color, and tap **Connect**.
+3. Its events appear in the **Calendar** tab and on **Today's plan**. Tap the chips above the calendar to show or hide each one.
+
+The links are saved to your account, so connecting them once covers your iPhone and iPad.
+
+**Good to know**
+
+- Events are view-only. Edit or delete them in Google or iOS Calendar.
+- The planner refreshes them when you open it and every 15 minutes while it's open. Tap **Refresh** in Settings to update right away.
+- Google's private feed can take a while to pick up brand-new events, sometimes a few hours. iCloud updates faster.
+- If a calendar shows "The ics-proxy function isn't deployed yet", repeat step A and check that the name is exactly `ics-proxy`.
+- If you remove a link from Google ("Reset" secret address) or turn off Public Calendar on iPhone, the planner can no longer read it. Paste the new link.
 
 ---
 

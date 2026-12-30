@@ -1,4 +1,5 @@
--- 2027 planner: run this once in Supabase → SQL Editor → New query → Run.
+-- 2027 planner: run this in Supabase → SQL Editor → New query → Run.
+-- Safe to run again at any time; it only adds what's missing.
 -- One row per person per section of the app (tasks, habits, goals, ...).
 
 create table if not exists public.user_data (
@@ -8,6 +9,10 @@ create table if not exists public.user_data (
   updated_at bigint not null default 0,   -- milliseconds; newest edit wins
   primary key (user_id, key)
 );
+
+-- Let signed-in users reach the table (row-level security below still limits them to their own rows).
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on public.user_data to authenticated;
 
 -- Each signed-in person can only see and change their own rows.
 alter table public.user_data enable row level security;

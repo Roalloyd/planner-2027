@@ -2,6 +2,6 @@
 // The anon / publishable key is safe to ship in the browser: row-level security in
 // supabase/schema.sql makes sure each signed-in person can only read and write their own rows.
 window.APP_CONFIG = {
-  SUPABASE_URL: 'https://YOUR_PROJECT_REF.supabase.co',
-  SUPABASE_ANON_KEY: 'YOUR_SUPABASE_ANON_KEY'
+  SUPABASE_URL: 'https://cfegkbncipihksypyuxs.supabase.co/rest/v1/',
+  SUPABASE_ANON_KEY: 'sb_publishable_l6ezYKwqbTmfhxIhEOyuIQ_7_wbsrYe'
 };

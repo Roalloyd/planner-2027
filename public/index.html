@@ -249,13 +249,25 @@ table.hb .nm{text-align:left;position:sticky;left:0;background:#0c1934;z-index:1
 .acct.in{width:36px;height:36px;padding:0;justify-content:center;background:linear-gradient(135deg,#3b82f6,#1e40af);border-color:rgba(147,197,253,.4);font-family:var(--disp);font-size:1rem}
 .acct-dot{position:absolute;right:-1px;bottom:-1px;font-size:9px;color:#93c5fd}.acct-dot.err{color:#f87171}
 button:disabled{opacity:.55;cursor:default}
-@media(max-width:900px){.acct b{display:none}}</style>
+@media(max-width:900px){.acct b{display:none}}
+/* connected calendars */
+.ev.ext{border-left:3px solid var(--c);background:rgba(13,25,52,.88);cursor:pointer}
+.ev.ext i{color:var(--c);font-size:.42rem}
+.ev.ext.allday{background:color-mix(in srgb,var(--c) 24%,rgba(13,25,52,.92))}
+.cal-c.today .ev.ext{background:rgba(255,255,255,.12)}
+.cal-c.today .ev.ext i{color:var(--c)}
+.allday{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.ad-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;font-size:.72rem;background:color-mix(in srgb,var(--c) 18%,rgba(13,25,52,.6));border:1px solid var(--line2);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ad-chip i{color:var(--c);font-size:.42rem}
+@media(max-width:900px){.feed-add{grid-template-columns:1fr!important}}
+</style>
 </head>
 <body>
 <div id="root"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+<script src="/vendor/ical.min.js"></script>
 <script src="/config.js"></script>
 <script src="/app.js"></script>
 <script>

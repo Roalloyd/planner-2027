@@ -1,5 +1,5 @@
 // Bump VERSION whenever you deploy changes so phones pick them up quickly.
-const VERSION = 'planner-2027-v3';
+const VERSION = 'planner-2027-v4';
 const SHELL = ['/', '/index.html', '/app.js', '/config.js', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png', '/icons/favicon-32.png', '/vendor/ical.min.js'];
 

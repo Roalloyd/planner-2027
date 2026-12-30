@@ -32,7 +32,7 @@ const PIE=['#1e40af','#2563eb','#3b82f6','#60a5fa','#93c5fd','#38bdf8','#818cf8'
 const TABS=[{id:'today',ic:'fa-sun',l:'Today'},{id:'calendar',ic:'fa-calendar-days',l:'Calendar'},{id:'goals',ic:'fa-bullseye',l:'Goals'},{id:'productivity',ic:'fa-feather',l:'Productivity'},{id:'tracker',ic:'fa-chart-simple',l:'Tracker'},{id:'settings',ic:'fa-gear',l:'Settings'}];
 
 /* ---------- storage + Supabase sync ---------- */
-const KEYS=['userName','goals','tasks','habits','habitLogs','funGoals','funCats','journal','notes','books','moods','savingsGoals','budgets','income','focus'];
+const KEYS=['userName','goals','tasks','habits','habitLogs','funGoals','funCats','journal','notes','books','moods','savingsGoals','budgets','income','focus','calFeeds'];
 const LS={
   get:k=>{try{const v=localStorage.getItem('y27_'+k);return v===null?null:JSON.parse(v);}catch(e){return null;}},
   set:(k,v)=>{try{localStorage.setItem('y27_'+k,JSON.stringify(v));}catch(e){}},
@@ -41,7 +41,10 @@ const getT=k=>{try{return +(localStorage.getItem('y27t_'+k)||0);}catch(e){return
 const setT=(k,t)=>{try{localStorage.setItem('y27t_'+k,String(t));}catch(e){}};
 const CFG=window.APP_CONFIG||{};
 const CONFIGURED=!!(CFG.SUPABASE_URL&&CFG.SUPABASE_ANON_KEY&&CFG.SUPABASE_URL.indexOf('YOUR_')<0&&CFG.SUPABASE_ANON_KEY.indexOf('YOUR_')<0);
-const sb=(CONFIGURED&&window.supabase)?window.supabase.createClient(CFG.SUPABASE_URL,CFG.SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,flowType:'pkce'}}):null;
+// Accept the URL in any form the dashboard shows it (e.g. with /rest/v1/ on the end) and keep only https://xxxx.supabase.co
+const SB_URL=(()=>{try{return new URL(String(CFG.SUPABASE_URL).trim()).origin;}catch(e){return String(CFG.SUPABASE_URL||'').trim();}})();
+const SB_KEY=String(CFG.SUPABASE_ANON_KEY||'').trim();
+const sb=(CONFIGURED&&window.supabase)?window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,flowType:'pkce'}}):null;
 const Sync={uid:null,appliers:{},timers:{},onStatus:()=>{},onUser:()=>{},channel:null,defaults:{}};
 
 function applyLocal(k,v,t){LS.set(k,v);setT(k,t);if(Sync.appliers[k])Sync.appliers[k](v,t);}
@@ -109,6 +112,75 @@ const Auth={
   verify:(email,token)=>sb.auth.verifyOtp({email,token,type:'email'}),
   signOut:()=>sb.auth.signOut(),
 };
+/* ---------- connected calendars (Google / iCloud feeds, read-only) ---------- */
+const FEED_COLORS=['#38bdf8','#a5b4fc','#5eead4','#f0abfc','#fcd34d','#fda4af'];
+const CalCache={
+  get:()=>{try{return JSON.parse(localStorage.getItem('y27_calcache')||'{}')||{};}catch(e){return {};}},
+  set:v=>{try{localStorage.setItem('y27_calcache',JSON.stringify(v));}catch(e){}},
+};
+const normFeedUrl=u=>{u=String(u||'').trim();return /^webcal:\/\//i.test(u)?'https://'+u.slice(9):u;};
+function parseICS(text,feedId){
+  const ICAL=window.ICAL;
+  if(!ICAL)throw new Error('The calendar reader did not load. Check your connection and refresh.');
+  const root=new ICAL.Component(ICAL.parse(text));
+  root.getAllSubcomponents('vtimezone').forEach(tz=>{try{ICAL.TimezoneService.register(tz);}catch(e){}});
+  const from=new Date(Date.now()-120*864e5), to=new Date(Date.now()+400*864e5);
+  const winStart=ICAL.Time.fromJSDate(from,true), winEnd=ICAL.Time.fromJSDate(to,true);
+  const vevents=root.getAllSubcomponents('vevent');
+  const exc={},masters=[];
+  vevents.forEach(v=>{if(v.hasProperty('recurrence-id')){const id=v.getFirstPropertyValue('uid');(exc[id]=exc[id]||[]).push(v);}else masters.push(v);});
+  const out=[];
+  const add=(title,start,end,loc,key)=>{
+    if(!start)return;
+    const allDay=!!start.isDate;
+    const s=start.toJSDate();
+    let e=end?end.toJSDate():null;
+    if(allDay){
+      let days=e?Math.round((new Date(e.getFullYear(),e.getMonth(),e.getDate())-new Date(s.getFullYear(),s.getMonth(),s.getDate()))/864e5):1;
+      days=Math.max(1,Math.min(days,31));
+      for(let i=0;i<days;i++){const d=new Date(s.getFullYear(),s.getMonth(),s.getDate()+i);if(d<from||d>to)continue;
+        out.push({id:feedId+'|'+key+'|'+i,feed:feedId,title:title||'(No title)',date:toI(d),time:'',endTime:'',allDay:true,days,loc:loc||''});}
+    }else{
+      if(s>to||(e||s)<from)return;
+      out.push({id:feedId+'|'+key,feed:feedId,title:title||'(No title)',date:toI(s),time:pad(s.getHours())+':'+pad(s.getMinutes()),
+        endTime:e&&toI(e)===toI(s)?pad(e.getHours())+':'+pad(e.getMinutes()):'',allDay:false,loc:loc||''});
+    }
+  };
+  const cancelled=c=>String((c&&c.getFirstPropertyValue('status'))||'').toUpperCase()==='CANCELLED';
+  masters.forEach(v=>{
+    try{
+      if(cancelled(v))return;
+      const ev=new ICAL.Event(v);
+      (exc[ev.uid]||[]).forEach(x=>{try{ev.relateException(x);}catch(e){}});
+      if(ev.isRecurring()){
+        const it=ev.iterator();let next,steps=0,added=0;
+        while((next=it.next())&&steps<20000&&added<1500){
+          steps++;
+          if(next.compare(winEnd)>0)break;
+          const d=ev.getOccurrenceDetails(next);
+          if(d.endDate&&d.endDate.compare(winStart)<0)continue;
+          if(cancelled(d.item.component))continue;
+          add(d.item.summary,d.startDate,d.endDate,d.item.location,ev.uid+'@'+next.toString());added++;
+        }
+      }else add(ev.summary,ev.startDate,ev.endDate,ev.location,ev.uid||Math.random().toString(36));
+    }catch(e){}
+  });
+  return out;
+}
+async function fetchFeed(feed){
+  if(!sb||!Sync.uid)throw new Error('Sign in to load this calendar.');
+  const {data,error}=await sb.functions.invoke('ics-proxy',{body:{url:normFeedUrl(feed.url)}});
+  if(error){
+    let m=error.message||'Could not load this calendar.';
+    try{if(error.context&&typeof error.context.json==='function'){const j=await error.context.json();if(j&&j.error)m=j.error;}}catch(e){}
+    if(/Failed to send|not found|404/i.test(m))m='The ics-proxy function isn\'t deployed yet. See "Connected calendars" in the README.';
+    throw new Error(m);
+  }
+  const text=typeof data==='string'?data:'';
+  if(text.indexOf('BEGIN:VCALENDAR')<0)throw new Error('That link did not return a calendar.');
+  return parseICS(text,feed.id);
+}
+
 // A home-screen app can stay open past midnight; reload so "today" is right.
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&toI(new Date())!==TODAY)window.location.reload();});
 
@@ -212,6 +284,7 @@ function Splash({onNav,stats,userName}){
 /* ================= TODAY ================= */
 function Today(P){
   const {tasks,setTasks,habits,habitLogs,setHabitLogs,goals,funGoals,notes,journal,moods,setMoods,savings,focus,nav,userName}=P;
+  const events=P.events||[];
   const [txt,setTxt]=useState('');const [tm,setTm]=useState('');
   const [ptxt,setPtxt]=useState('');const [padd,setPadd]=useState(false);
   const [all,setAll]=useState(null);
@@ -228,7 +301,9 @@ function Today(P){
   const tDone=today.filter(t=>t.completed).length;
   const dayPct=pct(tDone+hDone,today.length+habits.length);
   const nowHM=pad(NOW.getHours())+':'+pad(NOW.getMinutes());
-  const nextUp=timed.find(t=>!t.completed&&t.time>=nowHM)||today.find(t=>!t.completed);
+  const exT=events.filter(e=>e.date===TODAY&&!e.allDay), exA=events.filter(e=>e.date===TODAY&&e.allDay);
+  const plan=timed.map(t=>({k:'t',id:t.id,time:t.time,t})).concat(exT.map(e=>({k:'e',id:e.id,time:e.time,e}))).sort((a,b)=>a.time.localeCompare(b.time));
+  const nextUp=timed.filter(t=>!t.completed).concat(exT).filter(x=>x.time>=nowHM).sort((a,b)=>a.time.localeCompare(b.time))[0]||today.find(t=>!t.completed);
   const add=(title,time,flag)=>{if(!title.trim())return;setTasks([...tasks,{id:uid(),title:title.trim(),dueDate:TODAY,time:time||'',dur:0,cat:'Other',flag:!!flag,completed:false}]);};
   const upd=(id,p)=>setTasks(tasks.map(t=>t.id===id?{...t,...p}:t));
   const del=id=>setTasks(tasks.filter(t=>t.id!==id));
@@ -325,18 +400,24 @@ function Today(P){
     <div className="band2">
       <div className="plan-wrap">
         <section className="gc plan">
-          <CardHead icon="fa-clock" title="Today's plan" meta={timed.filter(t=>t.completed).length+' of '+timed.length}/>
+          <CardHead icon="fa-clock" title="Today's plan" meta={(exT.length+exA.length?(exT.length+exA.length)+' events · ':'')+timed.filter(t=>t.completed).length+'/'+timed.length+' tasks'}/>
           <div className="scroll">
-            {timed.length===0?<div className="empty">Tasks with a time show here. <button onClick={()=>nav('calendar')}>Open calendar</button></div>:
+            {exA.length?<div className="allday">{exA.map(e=><span key={e.id} className="ad-chip" style={{'--c':e.color}} title={e.cal}><i className="fas fa-circle"/>{e.title}</span>)}</div>:null}
+            {plan.length===0&&exA.length===0?<div className="empty">Tasks with a time and your calendar events show here. <button onClick={()=>nav('calendar')}>Open calendar</button></div>:
             <div className="tl">
-              {timed.map((t,i)=><React.Fragment key={t.id}>
-                {(i===0||sec(timed[i-1].time)!==sec(t.time))?<div className="tl-sec">{sec(t.time)}</div>:null}
-                <div className="tl-row">
-                  <span className="tl-time">{fTime(t.time)}</span>
-                  <span className={'tl-dot'+(t.completed?' on':'')}/>
-                  <div className={'tl-tx'+(t.completed?' done':'')}><b>{t.title}</b>{t.dur?<small>{fDur(t.dur)}</small>:null}</div>
-                  <Chk on={t.completed} onClick={()=>upd(t.id,{completed:!t.completed})}/>
-                </div>
+              {plan.map((p,i)=><React.Fragment key={p.id}>
+                {(i===0||sec(plan[i-1].time)!==sec(p.time))?<div className="tl-sec">{sec(p.time)}</div>:null}
+                {p.k==='t'?<div className="tl-row">
+                  <span className="tl-time">{fTime(p.t.time)}</span>
+                  <span className={'tl-dot'+(p.t.completed?' on':'')}/>
+                  <div className={'tl-tx'+(p.t.completed?' done':'')}><b>{p.t.title}</b>{p.t.dur?<small>{fDur(p.t.dur)}</small>:null}</div>
+                  <Chk on={p.t.completed} onClick={()=>upd(p.t.id,{completed:!p.t.completed})}/>
+                </div>:<div className="tl-row">
+                  <span className="tl-time">{fTime(p.e.time)}</span>
+                  <span className="tl-dot" style={{borderColor:p.e.color,background:p.e.color}}/>
+                  <div className="tl-tx"><b>{p.e.title}</b><small>{p.e.cal}{p.e.endTime?' · until '+fTime(p.e.endTime):''}</small></div>
+                  <span/>
+                </div>}
               </React.Fragment>)}
             </div>}
           </div>
@@ -482,12 +563,23 @@ function Today(P){
 }
 
 /* ================= CALENDAR ================= */
-function Calendar({tasks,setTasks}){
+function EventModal({ev,onClose}){
+  if(!ev)return null;
+  return <Mod open onClose={onClose} title={ev.title}>
+    <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:12}}><span style={{width:10,height:10,borderRadius:3,background:ev.color}}/><span className="mute" style={{fontSize:'.8rem'}}>{ev.cal}</span></div>
+    <div style={{fontSize:'.9rem',marginBottom:6}}><i className="far fa-calendar" style={{width:20,color:'var(--b4)'}}/>{fLong(ev.date)}</div>
+    <div style={{fontSize:'.9rem',marginBottom:6}}><i className="far fa-clock" style={{width:20,color:'var(--b4)'}}/>{ev.allDay?(ev.days>1?'All day · '+ev.days+' days':'All day'):fTime(ev.time)+(ev.endTime?' – '+fTime(ev.endTime):'')}</div>
+    {ev.loc?<div style={{fontSize:'.9rem',marginBottom:6}}><i className="fas fa-location-dot" style={{width:20,color:'var(--b4)'}}/>{ev.loc}</div>:null}
+    <div className="mute" style={{fontSize:'.74rem',marginTop:14}}>This comes from your {ev.cal} calendar. Edit or delete it there.</div>
+  </Mod>;
+}
+function Calendar({tasks,setTasks,events,feeds,setFeeds,nav}){
   const [mode,setMode]=useState('month');
   const [cur,setCur]=useState(TODAY);
   const [over,setOver]=useState(null);
   const [copy,setCopy]=useState(false);
   const [modal,setModal]=useState(null);
+  const [evOpen,setEvOpen]=useState(null);
   const dragRef=useRef(null);
   const d0=parseD(cur);
   const upd=(id,p)=>setTasks(tasks.map(t=>t.id===id?{...t,...p}:t));
@@ -502,13 +594,22 @@ function Calendar({tasks,setTasks}){
     else if(t.dueDate!==iso)upd(id,{dueDate:iso});
   };
   const dz=iso=>({onDragOver:e=>{e.preventDefault();if(over!==iso)setOver(iso);},onDragLeave:()=>setOver(o=>o===iso?null:o),onDrop:e=>dropTo(e,iso)});
-  const sorted=iso=>tasks.filter(t=>t.dueDate===iso).sort((a,b)=>(a.time||'99').localeCompare(b.time||'99'));
+  // tasks + connected events for a day, all-day events first, then by time
+  const items=iso=>{
+    const a=events.filter(e=>e.date===iso).map(e=>({k:'e',id:e.id,e,s:e.allDay?'00':'1'+e.time}));
+    const b=tasks.filter(t=>t.dueDate===iso).map(t=>({k:'t',id:t.id,t,s:t.time?'1'+t.time:'9'}));
+    return a.concat(b).sort((x,y)=>x.s.localeCompare(y.s));
+  };
   const Ev=({t})=><button className={'ev'+(t.completed?' done':'')+(t.flag?' flag':'')} draggable
     onDragStart={e=>{dragRef.current=t.id;try{e.dataTransfer.setData('text/plain',t.id);e.dataTransfer.effectAllowed='copyMove';}catch(err){}}}
     onDragEnd={()=>{dragRef.current=null;setOver(null);}}
     onClick={e=>{e.stopPropagation();setModal({task:t});}}>
     <i className={'fas '+(TC[t.cat]||TC.Other)}/><span>{t.time?fTime(t.time)+' ':''}{t.title}</span>
   </button>;
+  const Ext=({e})=><button className={'ev ext'+(e.allDay?' allday':'')} style={{'--c':e.color}} onClick={x=>{x.stopPropagation();setEvOpen(e);}} title={e.cal}>
+    <i className="fas fa-circle"/><span>{!e.allDay?fTime(e.time)+' ':''}{e.title}</span>
+  </button>;
+  const Item=({it})=>it.k==='e'?<Ext e={it.e}/>:<Ev t={it.t}/>;
   const shift=n=>{const d=parseD(cur);if(mode==='month')d.setMonth(d.getMonth()+n,1);else d.setDate(d.getDate()+n*(mode==='week'?7:1));setCur(toI(d));};
   const wStart=addDays(cur,-d0.getDay());
   const title=mode==='month'?MOF[d0.getMonth()]+' '+d0.getFullYear():mode==='week'?fShort(wStart)+' – '+fShort(addDays(wStart,6))+', '+parseD(addDays(wStart,6)).getFullYear():fLong(cur);
@@ -522,12 +623,12 @@ function Calendar({tasks,setTasks}){
     const cells=Array.from({length:n},(_,i)=>addDays(start,i));
     body=<div className="cal">
       <div className="cal-hd">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d=><div key={d}>{d}</div>)}</div>
-      <div className="cal-g">{cells.map(iso=>{const dt=parseD(iso);const out=dt.getMonth()!==d0.getMonth();const ts=sorted(iso);
+      <div className="cal-g">{cells.map(iso=>{const dt=parseD(iso);const out=dt.getMonth()!==d0.getMonth();const its=items(iso);
         return <div key={iso} className={'cal-c'+(out?' out':'')+(iso===TODAY?' today':'')+(over===iso?' drop':'')} {...dz(iso)} onClick={()=>setModal({date:iso})}>
           <button className="cal-n" onClick={e=>{e.stopPropagation();setCur(iso);setMode('day');}}>{dt.getDate()}</button>
           <button className="cal-add" onClick={e=>{e.stopPropagation();setModal({date:iso});}} aria-label="Add task"><i className="fas fa-plus"/></button>
-          {ts.slice(0,3).map(t=><Ev key={t.id} t={t}/>)}
-          {ts.length>3?<button className="more" onClick={e=>{e.stopPropagation();setCur(iso);setMode('day');}}>+{ts.length-3} more</button>:null}
+          {its.slice(0,3).map(it=><Item key={it.id} it={it}/>)}
+          {its.length>3?<button className="more" onClick={e=>{e.stopPropagation();setCur(iso);setMode('day');}}>+{its.length-3} more</button>:null}
         </div>;})}</div>
     </div>;
   } else if(mode==='week'){
@@ -537,22 +638,29 @@ function Calendar({tasks,setTasks}){
           <span className="mute" style={{fontSize:'.72rem'}}>{dt.toLocaleDateString('en',{weekday:'short'})}</span>
           <button className="cal-n" style={{fontSize:'1.6rem'}} onClick={()=>{setCur(iso);setMode('day');}}>{dt.getDate()}</button>
         </div>
-        {sorted(iso).map(t=><Ev key={t.id} t={t}/>)}
+        {items(iso).map(it=><Item key={it.id} it={it}/>)}
         <button className="more" style={{marginTop:10}} onClick={()=>setModal({date:iso})}><i className="fas fa-plus"/> Add</button>
       </div>;})}</div>;
   } else {
-    const ts=sorted(cur);
+    const its=items(cur);const ts=its.filter(i=>i.k==='t').map(i=>i.t);
     body=<div className="gc" {...dz(cur)}>
-      <CardHead icon="fa-calendar-day" title={fLong(cur)} meta={ts.filter(t=>t.completed).length+' of '+ts.length+' done'}/>
-      {ts.map(t=><div key={t.id} className="row">
-        <Chk on={t.completed} onClick={()=>upd(t.id,{completed:!t.completed})}/>
-        <span className="mute" style={{width:64,fontFamily:'var(--disp)',fontSize:'1rem'}}>{t.time?fTime(t.time):'Any time'}</span>
-        <i className={'fas '+(TC[t.cat]||TC.Other)} style={{color:'var(--b4)',fontSize:'.8rem'}}/>
-        <span className={'tx'+(t.completed?' done':'')}>{t.title}{t.dur?<span className="mute" style={{fontSize:'.7rem'}}> · {fDur(t.dur)}</span>:null}</span>
-        {t.flag?<i className="fas fa-flag" style={{color:'var(--b4)',fontSize:'.7rem'}}/>:null}
-        <button className="ib" onClick={()=>setModal({task:t})} aria-label="Edit"><i className="fas fa-pen"/></button>
-      </div>)}
-      {ts.length===0?<div className="empty">Nothing on this day yet.</div>:null}
+      <CardHead icon="fa-calendar-day" title={fLong(cur)} meta={ts.filter(t=>t.completed).length+' of '+ts.length+' tasks done'}/>
+      {its.map(it=>it.k==='e'?
+        <div key={it.id} className="row" style={{cursor:'pointer'}} onClick={()=>setEvOpen(it.e)}>
+          <span style={{width:22,display:'grid',placeItems:'center'}}><span style={{width:10,height:10,borderRadius:3,background:it.e.color}}/></span>
+          <span className="mute" style={{width:64,fontFamily:'var(--disp)',fontSize:'1rem'}}>{it.e.allDay?'All day':fTime(it.e.time)}</span>
+          <span className="tx">{it.e.title}<span className="mute" style={{fontSize:'.7rem'}}> · {it.e.cal}{it.e.endTime?' · until '+fTime(it.e.endTime):''}</span></span>
+          <i className="fas fa-lock dim" style={{fontSize:'.65rem'}} title="Edit in the original calendar"/>
+        </div>:
+        <div key={it.id} className="row">
+          <Chk on={it.t.completed} onClick={()=>upd(it.t.id,{completed:!it.t.completed})}/>
+          <span className="mute" style={{width:64,fontFamily:'var(--disp)',fontSize:'1rem'}}>{it.t.time?fTime(it.t.time):'Any time'}</span>
+          <i className={'fas '+(TC[it.t.cat]||TC.Other)} style={{color:'var(--b4)',fontSize:'.8rem'}}/>
+          <span className={'tx'+(it.t.completed?' done':'')}>{it.t.title}{it.t.dur?<span className="mute" style={{fontSize:'.7rem'}}> · {fDur(it.t.dur)}</span>:null}</span>
+          {it.t.flag?<i className="fas fa-flag" style={{color:'var(--b4)',fontSize:'.7rem'}}/>:null}
+          <button className="ib" onClick={()=>setModal({task:it.t})} aria-label="Edit"><i className="fas fa-pen"/></button>
+        </div>)}
+      {its.length===0?<div className="empty">Nothing on this day yet.</div>:null}
       <button className="bt bs" style={{marginTop:12}} onClick={()=>setModal({date:cur})}><i className="fas fa-plus"/> Add task</button>
     </div>;
   }
@@ -571,9 +679,15 @@ function Calendar({tasks,setTasks}){
         <button className="bt bp" onClick={()=>setModal({date:mode==='day'?cur:TODAY})}><i className="fas fa-plus"/> New</button>
       </div>
     </div>
-    <div className="hint" style={{marginBottom:12}}><i className="fas fa-hand-pointer"/> Press and drag a task to another day. Switch to Copy to duplicate it instead, or tap a task to duplicate it to any date.</div>
+    <div className="chips" style={{marginBottom:12,alignItems:'center'}}>
+      <span className="chip on" style={{cursor:'default'}}><i className="fas fa-list-check"/> Tasks</span>
+      {feeds.map(f=><button key={f.id} className={'chip'+(f.on!==false?' on':'')} onClick={()=>setFeeds(feeds.map(x=>x.id===f.id?{...x,on:x.on===false}:x))} aria-pressed={f.on!==false}>
+        <span style={{width:9,height:9,borderRadius:3,background:f.color,opacity:f.on===false?.35:1}}/>{f.name}</button>)}
+      <button className="chip" onClick={()=>nav('settings')}><i className="fas fa-plus"/> {feeds.length?'Manage calendars':'Connect Google or iOS calendar'}</button>
+    </div>
     {body}
     <TaskModal state={modal} onClose={()=>setModal(null)} onSave={saveTask} onDelete={del} onDuplicate={dup}/>
+    <EventModal ev={evOpen} onClose={()=>setEvOpen(null)}/>
   </div>;
 }
 
@@ -1081,7 +1195,60 @@ function AccountCard({status,user}){
     {msg?<div style={{color:'#f87171',fontSize:'.76rem',marginTop:10}}>{msg}</div>:null}
   </section>;
 }
-function Settings({userName,setUserName,status,user,all,setters}){
+function ConnectedCalendars({user,feeds,setFeeds,cache,refresh,busy}){
+  const [name,setName]=useState('');
+  const [url,setUrl]=useState('');
+  const [color,setColor]=useState(FEED_COLORS[0]);
+  const [err,setErr]=useState('');
+  const [help,setHelp]=useState(false);
+  const ago=t=>{if(!t)return'';const m=Math.round((Date.now()-t)/60000);return m<1?'just now':m<60?m+' min ago':Math.round(m/60)+' h ago';};
+  const add=()=>{
+    const u=url.trim();
+    if(!/^(https|webcal):\/\//i.test(u)){setErr('Paste a link that starts with https:// or webcal://');return;}
+    if(feeds.some(f=>normFeedUrl(f.url)===normFeedUrl(u))){setErr('That calendar is already connected.');return;}
+    const n=name.trim()||(/google/i.test(u)?'Google':/icloud/i.test(u)?'iCloud':'Calendar');
+    setFeeds([...feeds,{id:uid(),name:n,url:u,color,on:true}]);
+    setName('');setUrl('');setErr('');setColor(FEED_COLORS[(feeds.length+1)%FEED_COLORS.length]);
+  };
+  return <section className="gc s12">
+    <CardHead icon="fa-calendar-plus" title="Connected calendars" meta={feeds.length?(busy?'Refreshing…':'Refresh'):undefined} onMeta={feeds.length&&!busy?()=>refresh(true):undefined}/>
+    {!user?<div className="mute" style={{fontSize:'.8rem',lineHeight:1.6}}>Sign in above to show your Google and iOS calendars here.</div>:<>
+      {feeds.map(f=>{const c=cache[f.id]||{};return <div key={f.id} className="row">
+        <span style={{width:12,height:12,borderRadius:4,background:f.color,flexShrink:0}}/>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontSize:'.86rem',fontWeight:600}}>{f.name}</div>
+          <div style={{fontSize:'.7rem',color:c.err?'#f87171':'var(--mute)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{c.err?c.err:c.at?(c.events||[]).length+' events · updated '+ago(c.at):'Loading…'}</div>
+        </div>
+        <div style={{display:'flex',gap:4}}>{FEED_COLORS.map(col=><button key={col} onClick={()=>setFeeds(feeds.map(x=>x.id===f.id?{...x,color:col}:x))} aria-label="Color" style={{width:16,height:16,borderRadius:5,border:f.color===col?'2px solid #fff':'none',background:col,padding:0}}/>)}</div>
+        <Chk on={f.on!==false} onClick={()=>setFeeds(feeds.map(x=>x.id===f.id?{...x,on:x.on===false}:x))} label={'Show '+f.name}/>
+        <button className="ib" onClick={()=>setFeeds(feeds.filter(x=>x.id!==f.id))} aria-label={'Remove '+f.name}><i className="fas fa-trash-can"/></button>
+      </div>;})}
+      <div style={{display:'grid',gridTemplateColumns:'160px minmax(0,1fr) auto auto',gap:8,alignItems:'center',marginTop:feeds.length?14:0}} className="feed-add">
+        <input className="inp" placeholder="Name (e.g. Google)" value={name} onChange={e=>setName(e.target.value)}/>
+        <input className="inp" placeholder="Paste the private iCal / webcal link" value={url} onChange={e=>{setUrl(e.target.value);setErr('');}} onKeyDown={e=>{if(e.key==='Enter')add();}}/>
+        <div style={{display:'flex',gap:4}}>{FEED_COLORS.map(col=><button key={col} onClick={()=>setColor(col)} aria-label="Pick color" style={{width:20,height:20,borderRadius:6,border:color===col?'2px solid #fff':'none',background:col,padding:0}}/>)}</div>
+        <button className="bt bp" onClick={add}><i className="fas fa-plus"/> Connect</button>
+      </div>
+      {err?<div style={{color:'#f87171',fontSize:'.76rem',marginTop:8}}>{err}</div>:null}
+      <button className="more-btn" style={{marginTop:8}} onClick={()=>setHelp(!help)}><i className={'fas '+(help?'fa-chevron-up':'fa-circle-question')}/> Where do I find the link?</button>
+      {help?<div className="g2" style={{marginTop:8,fontSize:'.78rem',lineHeight:1.7}}>
+        <div style={{padding:12,borderRadius:12,background:'rgba(13,25,52,.55)',border:'1px solid var(--line)'}}>
+          <b>Google Calendar</b> (on a computer)<br/>
+          Settings (gear) → click your calendar on the left → <b>Integrate calendar</b> → copy <b>Secret address in iCal format</b>.<br/>
+          <span className="mute">Do this for each Google calendar you want, e.g. Work and Personal.</span>
+        </div>
+        <div style={{padding:12,borderRadius:12,background:'rgba(13,25,52,.55)',border:'1px solid var(--line)'}}>
+          <b>iPhone / iCloud Calendar</b><br/>
+          Calendar app → <b>Calendars</b> → tap ⓘ next to a calendar → turn on <b>Public Calendar</b> → <b>Share Link…</b> → Copy.<br/>
+          <span className="mute">If your iPhone calendars are Google ones, use the Google link instead.</span>
+        </div>
+      </div>:null}
+      <div className="mute" style={{fontSize:'.72rem',marginTop:10}}>Read-only: events show in your calendar and today's plan. Edit them in Google or iOS Calendar. Updates every 15 minutes while the app is open.</div>
+    </>}
+  </section>;
+}
+
+function Settings({userName,setUserName,status,user,all,setters,feeds,setFeeds,calCache,refreshCals,calBusy}){
   const fileRef=useRef();
   const exportData=()=>{const b=new Blob([JSON.stringify(all,null,2)],{type:'application/json'});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;a.download='2027-backup-'+TODAY+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1000);};
   const importData=e=>{const file=e.target.files[0];if(!file)return;const r=new FileReader();r.onload=ev=>{try{const d=JSON.parse(ev.target.result);Object.keys(d).forEach(k=>{if(setters[k])setters[k](d[k]);});alert('Backup restored.');}catch(err){alert('That file is not a 2027 backup.');}};r.readAsText(file);e.target.value='';};
@@ -1093,6 +1260,7 @@ function Settings({userName,setUserName,status,user,all,setters}){
       <div className="mute" style={{fontSize:'.74rem'}}>Used on the opening screen and in your daily greeting.</div>
     </section>
     <AccountCard status={status} user={user}/>
+    <ConnectedCalendars user={user} feeds={feeds} setFeeds={setFeeds} cache={calCache} refresh={refreshCals} busy={calBusy}/>
     <section className="gc s6">
       <CardHead icon="fa-mobile-screen-button" title="Use it like an app"/>
       <div className="mute" style={{fontSize:'.8rem',lineHeight:1.7}}>On iPhone or iPad, open this site in Safari, tap Share, then Add to Home Screen. Sign in from the home-screen app itself, since iOS keeps it separate from Safari.</div>
@@ -1112,15 +1280,40 @@ function Settings({userName,setUserName,status,user,all,setters}){
 }
 
 /* ================= APP ================= */
-const DEFAULTS={userName:'',goals:[],tasks:[],habits:DH,habitLogs:[],funGoals:[],funCats:DEF_FUNCATS,journal:[],notes:[],books:[],moods:[],savingsGoals:[],budgets:[],income:0,focus:{}};
+const DEFAULTS={userName:'',goals:[],tasks:[],habits:DH,habitLogs:[],funGoals:[],funCats:DEF_FUNCATS,journal:[],notes:[],books:[],moods:[],savingsGoals:[],budgets:[],income:0,focus:{},calFeeds:[]};
 function App(){
   const [page,setPage]=useState('today');
   const [splash,setSplash]=useState(true);
   const [status,setStatus]=useState('checking');
   const [user,setUser]=useState(null);
+  const [calCache,setCalCache]=useState(()=>CalCache.get());
+  const [calBusy,setCalBusy]=useState(false);
   const S={};KEYS.forEach(k=>{S[k]=useStore(k,DEFAULTS[k]);});
   const v=k=>S[k][0], st=k=>S[k][1];
   useEffect(()=>{Sync.defaults=DEFAULTS;startSync(setStatus,setUser);},[]);
+  const feedsRef=useRef([]);feedsRef.current=Array.isArray(S.calFeeds[0])?S.calFeeds[0]:[];
+  const refreshCals=async force=>{
+    if(!Sync.uid)return;
+    const feeds=feedsRef.current,cache=CalCache.get();
+    setCalBusy(true);
+    for(const f of feeds){
+      const c=cache[f.id];
+      if(!force&&c&&c.url===f.url&&c.at&&Date.now()-c.at<15*60e3)continue;
+      try{cache[f.id]={at:Date.now(),url:f.url,events:await fetchFeed(f),err:''};}
+      catch(e){cache[f.id]={at:Date.now(),url:f.url,events:(c&&c.url===f.url&&c.events)||[],err:e.message||'Could not load this calendar.'};}
+      CalCache.set(cache);setCalCache({...cache});
+    }
+    Object.keys(cache).forEach(id=>{if(!feeds.some(f=>f.id===id))delete cache[id];});
+    CalCache.set(cache);setCalCache({...cache});setCalBusy(false);
+  };
+  const feedSig=feedsRef.current.map(f=>f.id+'|'+f.url).join(',');
+  useEffect(()=>{if(user)refreshCals(false);},[user&&user.id,feedSig]);
+  useEffect(()=>{
+    const iv=setInterval(()=>refreshCals(false),15*60e3);
+    const vis=()=>{if(document.visibilityState==='visible')refreshCals(false);};
+    document.addEventListener('visibilitychange',vis);
+    return()=>{clearInterval(iv);document.removeEventListener('visibilitychange',vis);};
+  },[]);
   useEffect(()=>{
     if(LS.get('migr_ph'))return;
     const hs=Array.isArray(S.habits[0])?S.habits[0]:[];
@@ -1134,6 +1327,7 @@ function App(){
   const savings=(Array.isArray(v('savingsGoals'))?v('savingsGoals'):[]).map(g=>({...g,tgt:g.tgt!=null?g.tgt:(g.targetAmount||0),cur:g.cur!=null?g.cur:(g.currentAmount||0)}));
   const habits=(v('habits')||[]).map(h=>({...h,icon:h.icon&&String(h.icon).indexOf('fa-')===0?h.icon:'fa-circle-check'}));
   const nav=p=>{setPage(p);setSplash(false);window.scrollTo(0,0);};
+  const events=[];feedsRef.current.forEach(f=>{if(f.on===false)return;const c=calCache[f.id];if(c&&c.url===f.url&&Array.isArray(c.events))c.events.forEach(e=>events.push({...e,color:f.color,cal:f.name}));});
   const goals=v('goals'),funGoals=v('funGoals'),habitLogs=v('habitLogs'),moods=v('moods');
   const big=goals.filter(g=>!g.parentId);
   const doneBig=big.filter(g=>goalPct(goals,g.id)===100).length;
@@ -1160,12 +1354,12 @@ function App(){
       </button>:null}
     </div></header>
     <main className="pg">
-      {page==='today'?<Today tasks={v('tasks')} setTasks={st('tasks')} habits={habits} habitLogs={habitLogs} setHabitLogs={st('habitLogs')} goals={goals} funGoals={funGoals} notes={v('notes')} journal={v('journal')} moods={moods} setMoods={st('moods')} savings={savings} focus={v('focus')} nav={nav} userName={v('userName')}/>:null}
-      {page==='calendar'?<Calendar tasks={v('tasks')} setTasks={st('tasks')}/>:null}
+      {page==='today'?<Today tasks={v('tasks')} setTasks={st('tasks')} habits={habits} habitLogs={habitLogs} setHabitLogs={st('habitLogs')} goals={goals} funGoals={funGoals} notes={v('notes')} journal={v('journal')} moods={moods} setMoods={st('moods')} savings={savings} focus={v('focus')} events={events} nav={nav} userName={v('userName')}/>:null}
+      {page==='calendar'?<Calendar tasks={v('tasks')} setTasks={st('tasks')} events={events} feeds={feedsRef.current} setFeeds={st('calFeeds')} nav={nav}/>:null}
       {page==='goals'?<GoalsPage goals={goals} setGoals={st('goals')} funGoals={funGoals} setFunGoals={st('funGoals')} funCats={v('funCats')} setFunCats={st('funCats')} savings={savings} setSavings={st('savingsGoals')} budgets={v('budgets')} setBudgets={st('budgets')} income={v('income')} setIncome={st('income')}/>:null}
       {page==='productivity'?<Productivity journal={v('journal')} setJournal={st('journal')} notes={v('notes')} setNotes={st('notes')} books={v('books')} setBooks={st('books')} focus={v('focus')} setFocus={st('focus')}/>:null}
       {page==='tracker'?<Tracker habits={habits} setHabits={st('habits')} habitLogs={habitLogs} setHabitLogs={st('habitLogs')} moods={moods} setMoods={st('moods')}/>:null}
-      {page==='settings'?<Settings userName={v('userName')} setUserName={st('userName')} status={status} user={user} all={all} setters={setters}/>:null}
+      {page==='settings'?<Settings userName={v('userName')} setUserName={st('userName')} status={status} user={user} all={all} setters={setters} feeds={feedsRef.current} setFeeds={st('calFeeds')} calCache={calCache} refreshCals={refreshCals} calBusy={calBusy}/>:null}
     </main>
   </div>;
 }

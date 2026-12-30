@@ -45,13 +45,22 @@ const CONFIGURED=!!(CFG.SUPABASE_URL&&CFG.SUPABASE_ANON_KEY&&CFG.SUPABASE_URL.in
 const SB_URL=(()=>{try{return new URL(String(CFG.SUPABASE_URL).trim()).origin;}catch(e){return String(CFG.SUPABASE_URL||'').trim();}})();
 const SB_KEY=String(CFG.SUPABASE_ANON_KEY||'').trim();
 const sb=(CONFIGURED&&window.supabase)?window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,flowType:'pkce'}}):null;
-const Sync={uid:null,appliers:{},timers:{},onStatus:()=>{},onUser:()=>{},channel:null,defaults:{}};
+const Sync={lastError:'',uid:null,appliers:{},timers:{},onStatus:()=>{},onUser:()=>{},channel:null,defaults:{}};
 
+function explainSyncError(m){
+  m=String(m||'');
+  if(/does not exist|schema cache|Could not find the table/i.test(m))return 'The user_data table is missing in Supabase. Run supabase/schema.sql in the SQL Editor.';
+  if(/row-level security|permission denied|42501/i.test(m))return 'Supabase blocked the save (permissions). Re-run supabase/schema.sql in the SQL Editor.';
+  if(/JWT|token|401/i.test(m))return 'Your sign-in expired. Sign out and sign in again.';
+  if(/Failed to fetch|NetworkError|network/i.test(m))return 'No connection to Supabase right now. It will retry when you are back online.';
+  return m;
+}
+function syncFail(where,err){Sync.lastError=explainSyncError(err&&err.message||err);console.warn('sync '+where,err);Sync.onStatus('error');}
 function applyLocal(k,v,t){LS.set(k,v);setT(k,t);if(Sync.appliers[k])Sync.appliers[k](v,t);}
 async function pushNow(k){
   if(!sb||!Sync.uid)return;
   const {error}=await sb.from('user_data').upsert({user_id:Sync.uid,key:k,value:LS.get(k),updated_at:getT(k)},{onConflict:'user_id,key'});
-  if(error){console.warn('sync push',k,error.message);Sync.onStatus('error');}
+  if(error)syncFail('push '+k,error);
 }
 function schedulePush(k){
   if(!sb||!Sync.uid)return;
@@ -60,16 +69,16 @@ function schedulePush(k){
 }
 async function pullAll(){
   if(!sb||!Sync.uid)return;
-  Sync.onStatus('syncing');
+  Sync.lastError='';Sync.onStatus('syncing');
   const {data,error}=await sb.from('user_data').select('key,value,updated_at');
-  if(error){console.warn('sync pull',error.message);Sync.onStatus('error');return;}
+  if(error){syncFail('pull',error);return;}
   const remote={};(data||[]).forEach(r=>{remote[r.key]=r;});
   for(const k of KEYS){
     const r=remote[k],rt=r?(+r.updated_at||0):0,lt=getT(k);
     if(r&&rt>lt)applyLocal(k,r.value,rt);
     else if(lt>0&&rt<lt)await pushNow(k);
   }
-  Sync.onStatus('synced');
+  if(!Sync.lastError)Sync.onStatus('synced');
 }
 function subscribe(){
   if(Sync.channel){sb.removeChannel(Sync.channel);Sync.channel=null;}
@@ -104,7 +113,7 @@ async function startSync(onStatus,onUser){
     sb.auth.onAuthStateChange((_e,s)=>{setTimeout(()=>handleSession(s),0);});
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&Sync.uid)pullAll();});
     window.addEventListener('online',()=>{if(Sync.uid)pullAll();});
-  }catch(e){console.warn(e);onStatus('error');}
+  }catch(e){syncFail('start',e);}
 }
 const Auth={
   google:()=>sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:window.location.origin+'/',queryParams:{prompt:'select_account'}}}),
@@ -1169,7 +1178,7 @@ function AccountCard({status,user}){
         <span className="logo-ic" style={{width:42,height:42,borderRadius:'50%',fontSize:16}}>{(name||user.email||'?').charAt(0).toUpperCase()}</span>
         <div style={{minWidth:0}}>{name?<div style={{fontWeight:600}}>{name}</div>:null}<div className="mute" style={{fontSize:'.8rem',overflow:'hidden',textOverflow:'ellipsis'}}>{user.email}</div></div>
       </div>
-      <div className="mute" style={{fontSize:'.78rem',lineHeight:1.6,marginTop:12}}>{status==='error'?'Changes are kept on this device and will sync when the connection is back.':'Sign in with this same account on your iPhone and iPad and everything stays in step.'}</div>
+      <div className="mute" style={{fontSize:'.78rem',lineHeight:1.6,marginTop:12}}>{status==='error'?<>Changes are kept on this device.<br/><b style={{color:'#f87171'}}>{Sync.lastError||'Sync failed.'}</b></>:'Sign in with this same account on your iPhone and iPad and everything stays in step.'}</div>
       <div style={{display:'flex',gap:8,marginTop:14,flexWrap:'wrap'}}>
         <button className="bt bs" onClick={()=>pullAll()}><i className="fas fa-rotate"/> Sync now</button>
         <button className="bt ghost" onClick={()=>Auth.signOut()}><i className="fas fa-right-from-bracket"/> Sign out</button>
